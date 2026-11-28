@@ -1,8 +1,22 @@
-venv/
+# Python generated files
 __pycache__/
-*.pyc
-.DS_Store
+*.py[cod]
+
+# Virtual environment
+.venv/
+venv/
+
+# Pytest and coverage reports
+.pytest_cache/
 .coverage
-.pytest_cache
-htmlcov
-.github/
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# macOS generated files
+.DS_Store
