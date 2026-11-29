@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from app.models import User
 from app.schemas import UserCreate, UserRead
+from app.schemas import UserLogin
 
 
 def test_user_create_valid_data(user_data):
@@ -227,3 +228,123 @@ def test_user_read_excludes_sensitive_information(user_data):
     }
 
     assert "sample_password_hash" not in user.model_dump_json()
+
+
+def test_user_login_valid(user_data):
+    """Verify valid credential schema creation."""
+
+    credentials = UserLogin(
+        username=user_data["username"],
+        password=user_data["password"]
+    )
+
+    assert credentials.username == user_data["username"]
+
+    assert (
+        credentials.password.get_secret_value()
+        == user_data["password"]
+    )
+
+
+def test_user_login_password_masked(user_data):
+    """Verify password masking."""
+
+    credentials = UserLogin(
+        username=user_data["username"],
+        password=user_data["password"]
+    )
+
+    assert user_data["password"] not in repr(credentials)
+
+    assert user_data["password"] not in (
+        credentials.model_dump_json()
+    )
+
+
+def test_user_login_username_normalization():
+    """Verify username whitespace removal."""
+
+    credentials = UserLogin(
+        username="  testuser  ",
+        password="TestPassword123!"
+    )
+
+    assert credentials.username == "testuser"
+
+
+@pytest.mark.parametrize(
+    "username",
+    ["", "ab", "   ", "a" * 51, None, 123]
+)
+def test_user_login_invalid_username(username):
+    """Verify invalid usernames are rejected."""
+
+    with pytest.raises(ValidationError):
+        UserLogin(
+            username=username,
+            password="TestPassword123!"
+        )
+
+
+@pytest.mark.parametrize(
+    "password",
+    ["", None, 123, "a" * 73, "é" * 37]
+)
+def test_user_login_invalid_password(password):
+    """Verify invalid passwords are rejected."""
+
+    with pytest.raises(ValidationError):
+        UserLogin(
+            username="testuser",
+            password=password
+        )
+
+
+@pytest.mark.parametrize(
+    "password",
+    ["a", "a" * 72, "é" * 36, "😀" * 18]
+)
+def test_user_login_valid_password_boundaries(password):
+    """Verify valid password byte boundaries."""
+
+    credentials = UserLogin(
+        username="testuser",
+        password=password
+    )
+
+    assert (
+        credentials.password.get_secret_value()
+        == password
+    )
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["username", "password"]
+)
+def test_user_login_missing_field(field):
+    """Verify required credential fields."""
+
+    payload = {
+        "username": "testuser",
+        "password": "TestPassword123!"
+    }
+
+    del payload[field]
+
+    with pytest.raises(ValidationError):
+        UserLogin(**payload)
+
+
+def test_user_login_extra_field():
+    """Verify unexpected fields are rejected."""
+
+    with pytest.raises(ValidationError):
+        UserLogin(
+            username="testuser",
+            password="TestPassword123!",
+            email="test@example.com"
+        )
+
+        
+                                    

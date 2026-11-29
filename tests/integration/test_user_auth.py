@@ -26,6 +26,13 @@ from app.models import User
 from app.schemas import UserRead
 
 
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+
+from app.auth import get_db
+from main import app
+
 @pytest.fixture
 def hashed_password(user_data):
     """Generate a valid password hash for testing."""
@@ -723,4 +730,558 @@ def test_registered_user_safe_response(
 
     assert user.password_hash not in (
         response.model_dump_json()
-    )                          
+    )
+
+
+@pytest.fixture
+def user_api_client(business_db_session):
+    """Provide an API client with mocked database dependencies."""
+
+    app.dependency_overrides[get_db] = (
+        lambda: business_db_session
+    )
+
+    try:
+        with (
+            patch("main.initialize_database"),
+            patch("main.get_engine"),
+            patch("main.get_settings") as mock_settings
+        ):
+            mock_settings.return_value.log_level = "INFO"
+
+            with TestClient(app) as client:
+                yield client
+
+    finally:
+        app.dependency_overrides.pop(get_db, None)                              
+
+
+def test_api_root(user_api_client):
+    """Verify application information."""
+
+    response = user_api_client.get("/")
+
+    assert response.status_code == 200
+
+    assert response.json() == {
+        "message": "Welcome to Secure User Management API",
+        "version": "1.0.0"
+    }
+
+
+def test_api_health(user_api_client):
+    """Verify application health."""
+
+    response = user_api_client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "healthy"}
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["/docs", "/redoc", "/openapi.json"]
+)
+def test_api_documentation(user_api_client, endpoint):
+    """Verify API documentation availability."""
+
+    response = user_api_client.get(endpoint)
+
+    assert response.status_code == 200
+
+
+def test_api_openapi_paths(user_api_client):
+    """Verify required endpoints are documented."""
+
+    response = user_api_client.get("/openapi.json")
+
+    paths = response.json()["paths"]
+
+    assert "/" in paths
+    assert "/health" in paths
+    assert "/ready" in paths
+    assert "/users" in paths
+    assert "/auth/verify" in paths
+
+
+def test_api_readiness_success(
+    user_api_client,
+    business_db_session
+):
+    """Verify successful database readiness."""
+
+    response = user_api_client.get("/ready")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
+
+    business_db_session.execute.assert_called_once()
+
+    query = business_db_session.execute.call_args.args[0]
+
+    assert str(query) == "SELECT 1"
+
+
+def test_api_readiness_failure(
+    user_api_client,
+    business_db_session
+):
+    """Verify database connectivity failure handling."""
+
+    business_db_session.execute.side_effect = (
+        SQLAlchemyError("Database unavailable")
+    )
+
+    response = user_api_client.get("/ready")
+
+    assert response.status_code == 503
+
+    assert response.json() == {
+        "detail": "Database unavailable"
+    }
+
+
+def test_api_registration_success(
+    user_api_client,
+    user_data,
+    registered_user,
+    business_db_session
+):
+    """Verify successful and secure user registration."""
+
+    with patch(
+        "main.create_user",
+        return_value=registered_user
+    ) as mock_create:
+
+        response = user_api_client.post(
+            "/users",
+            json=user_data
+        )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert data["id"] == registered_user.id
+    assert data["username"] == registered_user.username
+    assert data["email"] == registered_user.email
+    assert "created_at" in data
+
+    assert "password" not in data
+    assert "password_hash" not in data
+
+    assert user_data["password"] not in response.text
+    assert registered_user.password_hash not in response.text
+
+    mock_create.assert_called_once()
+
+    session, submitted_user = mock_create.call_args.args
+
+    assert session is business_db_session
+
+    assert submitted_user.username == user_data["username"]
+
+    assert (
+        submitted_user.password.get_secret_value()
+        == user_data["password"]
+    )
+
+
+@pytest.mark.parametrize(
+    "exception_class, message",
+    [
+        (
+            DuplicateUsernameError,
+            "Username already exists"
+        ),
+        (
+            DuplicateEmailError,
+            "Email already exists"
+        )
+    ]
+)
+def test_api_registration_duplicate(
+    user_api_client,
+    user_data,
+    exception_class,
+    message
+):
+    """Verify duplicate registration handling."""
+
+    with patch(
+        "main.create_user",
+        side_effect=exception_class(message)
+    ):
+        response = user_api_client.post(
+            "/users",
+            json=user_data
+        )
+
+    assert response.status_code == 409
+
+    assert response.json() == {
+        "detail": message
+    }
+
+
+@pytest.mark.parametrize(
+    "error_code, expected_status, expected_message",
+    [
+        (
+            "23505",
+            409,
+            "Username or email already exists"
+        ),
+        (
+            "23502",
+            500,
+            "Unable to register user"
+        ),
+        (
+            None,
+            500,
+            "Unable to register user"
+        )
+    ]
+)
+def test_api_registration_integrity_error(
+    user_api_client,
+    user_data,
+    error_code,
+    expected_status,
+    expected_message
+):
+    """Verify PostgreSQL constraint error handling."""
+
+    original_error = SimpleNamespace(
+        pgcode=error_code
+    )
+
+    error = IntegrityError(
+        "INSERT INTO users",
+        {},
+        original_error
+    )
+
+    with patch(
+        "main.create_user",
+        side_effect=error
+    ):
+        response = user_api_client.post(
+            "/users",
+            json=user_data
+        )
+
+    assert response.status_code == expected_status
+
+    assert response.json() == {
+        "detail": expected_message
+    }
+
+
+def test_api_registration_database_error(
+    user_api_client,
+    user_data
+):
+    """Verify database errors do not expose internal details."""
+
+    with patch(
+        "main.create_user",
+        side_effect=SQLAlchemyError(
+            "Sensitive internal database details"
+        )
+    ):
+        response = user_api_client.post(
+            "/users",
+            json=user_data
+        )
+
+    assert response.status_code == 500
+
+    assert response.json() == {
+        "detail": "Unable to register user"
+    }
+
+    assert "Sensitive internal database details" not in (
+        response.text
+    )
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("username", "ab"),
+        ("username", "   "),
+        ("email", "invalid-email"),
+        ("password", "short"),
+        ("password", "a" * 73),
+        ("password", "é" * 37)
+    ]
+)
+def test_api_registration_invalid_data(
+    user_api_client,
+    user_data,
+    field,
+    value
+):
+    """Verify invalid registration data is rejected."""
+
+    payload = {
+        **user_data,
+        field: value
+    }
+
+    with patch("main.create_user") as mock_create:
+
+        response = user_api_client.post(
+            "/users",
+            json=payload
+        )
+
+    assert response.status_code == 422
+
+    assert "detail" in response.json()
+
+    mock_create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["username", "email", "password"]
+)
+def test_api_registration_missing_field(
+    user_api_client,
+    user_data,
+    field
+):
+    """Verify required registration fields."""
+
+    payload = user_data.copy()
+
+    del payload[field]
+
+    response = user_api_client.post(
+        "/users",
+        json=payload
+    )
+
+    assert response.status_code == 422
+
+
+def test_api_validation_does_not_expose_password(
+    user_api_client,
+    user_data
+):
+    """Verify rejected passwords are not returned."""
+
+    invalid_password = "abcXYZ"
+
+    payload = {
+        **user_data,
+        "password": invalid_password
+    }
+
+    response = user_api_client.post(
+        "/users",
+        json=payload
+    )
+
+    assert response.status_code == 422
+
+    assert invalid_password not in response.text
+
+    for error in response.json()["detail"]:
+
+        assert "input" not in error
+        assert "ctx" not in error
+
+        assert set(error) == {
+            "loc",
+            "msg",
+            "type"
+        }
+
+
+def test_api_authentication_success(
+    user_api_client,
+    user_data,
+    registered_user,
+    business_db_session
+):
+    """Verify successful credential verification."""
+
+    with patch(
+        "main.authenticate_user",
+        return_value=registered_user
+    ) as mock_authenticate:
+
+        response = user_api_client.post(
+            "/auth/verify",
+            json={
+                "username": user_data["username"],
+                "password": user_data["password"]
+            }
+        )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["username"] == registered_user.username
+
+    assert "password" not in data
+    assert "password_hash" not in data
+
+    assert registered_user.password_hash not in response.text
+
+    mock_authenticate.assert_called_once_with(
+        business_db_session,
+        user_data["username"],
+        user_data["password"]
+    )
+
+
+def test_api_authentication_invalid_credentials(
+    user_api_client
+):
+    """Verify invalid credentials are rejected."""
+
+    with patch(
+        "main.authenticate_user",
+        return_value=None
+    ):
+        response = user_api_client.post(
+            "/auth/verify",
+            json={
+                "username": "testuser",
+                "password": "IncorrectPassword!"
+            }
+        )
+
+    assert response.status_code == 401
+
+    assert response.json() == {
+        "detail": "Invalid username or password"
+    }
+
+
+def test_api_authentication_database_error(
+    user_api_client
+):
+    """Verify authentication database error handling."""
+
+    with patch(
+        "main.authenticate_user",
+        side_effect=SQLAlchemyError(
+            "Sensitive database details"
+        )
+    ):
+        response = user_api_client.post(
+            "/auth/verify",
+            json={
+                "username": "testuser",
+                "password": "TestPassword123!"
+            }
+        )
+
+    assert response.status_code == 500
+
+    assert response.json() == {
+        "detail": "Unable to verify credentials"
+    }
+
+    assert "Sensitive database details" not in response.text
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "username": "ab",
+            "password": "Password123!"
+        },
+        {
+            "username": "testuser",
+            "password": ""
+        },
+        {
+            "username": "testuser"
+        },
+        {
+            "password": "Password123!"
+        },
+        {
+            "username": "testuser",
+            "password": "a" * 73
+        },
+        {
+            "username": "testuser",
+            "password": "é" * 37
+        }
+    ]
+)
+def test_api_authentication_invalid_request(
+    user_api_client,
+    payload
+):
+    """Verify credential request validation."""
+
+    with patch("main.authenticate_user") as mock_auth:
+
+        response = user_api_client.post(
+            "/auth/verify",
+            json=payload
+        )
+
+    assert response.status_code == 422
+
+    mock_auth.assert_not_called()
+
+
+def test_api_application_lifespan():
+    """Verify successful startup and shutdown."""
+
+    with (
+        patch("main.initialize_database") as mock_init,
+        patch("main.get_engine") as mock_engine,
+        patch("main.get_settings") as mock_settings
+    ):
+        mock_settings.return_value.log_level = "INFO"
+
+        with TestClient(app) as client:
+
+            mock_init.assert_called_once()
+
+            response = client.get("/health")
+
+            assert response.status_code == 200
+
+        mock_engine.return_value.dispose.assert_called_once()
+
+
+def test_api_application_startup_failure():
+    """Verify database startup failures are propagated."""
+
+    with (
+        patch("main.initialize_database") as mock_init,
+        patch("main.get_engine") as mock_engine,
+        patch("main.get_settings") as mock_settings
+    ):
+        mock_settings.return_value.log_level = "INFO"
+
+        mock_init.side_effect = RuntimeError(
+            "Database initialization failed"
+        )
+
+        with pytest.raises(
+            RuntimeError,
+            match="Database initialization failed"
+        ):
+            with TestClient(app):
+                pass
+
+        mock_engine.return_value.dispose.assert_called_once()
+
+        
+                    
