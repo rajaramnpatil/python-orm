@@ -16,7 +16,7 @@ coverage.xml
 # Environment variables and secrets
 .env
 .env.*
-!.env.example
+!.env.sample
 
 # macOS generated files
 .DS_Store
