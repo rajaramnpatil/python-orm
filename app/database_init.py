@@ -12,7 +12,7 @@ from tenacity import (
     before_sleep_log
 )
 
-from app.database import Base, get_engine
+from app.database import get_engine
 from app.models import User
 
 
