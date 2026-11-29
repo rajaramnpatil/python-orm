@@ -1,0 +1,355 @@
+"""Tests for application and database configuration."""
+
+import pytest
+from pydantic import ValidationError
+from sqlalchemy.engine import URL
+
+from app.config import Settings, get_settings
+
+
+@pytest.fixture(autouse=True)
+def clean_settings_environment(monkeypatch):
+    """Isolate configuration tests from local settings."""
+
+    variables = [
+        "APP_NAME",
+        "APP_ENV",
+        "DEBUG",
+        "LOG_LEVEL",
+        "DB_HOST",
+        "DB_PORT",
+        "DB_NAME",
+        "DB_USER",
+        "DB_PASSWORD"
+    ]
+
+    for variable in variables:
+        monkeypatch.delenv(variable, raising=False)
+        monkeypatch.delenv(variable.lower(), raising=False)
+
+    get_settings.cache_clear()
+
+    yield
+
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def settings():
+    """Provide isolated application settings."""
+
+    return Settings(
+        _env_file=None,
+        db_password="TestPassword123!"
+    )
+
+
+def test_default_application_settings(settings):
+    """Verify default application configuration."""
+
+    assert settings.app_name == "FastAPI Calculator"
+    assert settings.app_env == "development"
+    assert settings.debug is False
+    assert settings.log_level == "INFO"
+
+
+def test_default_database_settings(settings):
+    """Verify default database configuration."""
+
+    assert settings.db_host == "localhost"
+    assert settings.db_port == 5432
+    assert settings.db_name == "calculator_db"
+    assert settings.db_user == "postgres"
+
+
+def test_database_password_is_masked(settings):
+    """Verify that the password is not exposed."""
+
+    password = settings.db_password.get_secret_value()
+
+    assert password not in repr(settings)
+    assert password not in settings.model_dump_json()
+    assert str(settings.db_password) == "**********"
+
+
+def test_database_url(settings):
+    """Verify the SQLAlchemy connection URL."""
+
+    url = settings.database_url
+
+    assert isinstance(url, URL)
+    assert url.drivername == "postgresql+psycopg2"
+    assert url.username == "postgres"
+    assert url.password == "TestPassword123!"
+    assert url.host == "localhost"
+    assert url.port == 5432
+    assert url.database == "calculator_db"
+
+
+def test_database_url_masks_password(settings):
+    """Verify that the URL masks the password."""
+
+    assert "TestPassword123!" not in str(
+        settings.database_url
+    )
+
+    assert "***" in str(settings.database_url)
+
+
+def test_database_url_special_characters():
+    """Verify support for special characters in passwords."""
+
+    password = "Password@123#:/!"
+
+    config = Settings(
+        _env_file=None,
+        db_password=password
+    )
+
+    assert config.database_url.password == password
+
+
+def test_environment_variable_overrides(monkeypatch):
+    """Verify that environment variables override defaults."""
+
+    monkeypatch.setenv("APP_NAME", "Test Calculator")
+    monkeypatch.setenv("APP_ENV", "testing")
+    monkeypatch.setenv("DEBUG", "true")
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    monkeypatch.setenv("DB_HOST", "test-db")
+    monkeypatch.setenv("DB_PORT", "5433")
+    monkeypatch.setenv("DB_NAME", "test_calculator")
+    monkeypatch.setenv("DB_USER", "test_user")
+    monkeypatch.setenv("DB_PASSWORD", "TestPassword!")
+
+    config = Settings(_env_file=None)
+
+    assert config.app_name == "Test Calculator"
+    assert config.app_env == "testing"
+    assert config.debug is True
+    assert config.log_level == "DEBUG"
+    assert config.db_host == "test-db"
+    assert config.db_port == 5433
+    assert config.db_name == "test_calculator"
+    assert config.db_user == "test_user"
+
+    assert (
+        config.db_password.get_secret_value()
+        == "TestPassword!"
+    )
+
+
+def test_settings_from_env_file(tmp_path):
+    """Verify configuration loading from an env file."""
+
+    env_file = tmp_path / ".env"
+
+    env_file.write_text(
+        "DB_HOST=env-database\n"
+        "DB_PORT=5434\n"
+        "DB_PASSWORD=EnvPassword123!\n",
+        encoding="utf-8"
+    )
+
+    config = Settings(_env_file=env_file)
+
+    assert config.db_host == "env-database"
+    assert config.db_port == 5434
+
+    assert (
+        config.db_password.get_secret_value()
+        == "EnvPassword123!"
+    )
+
+
+def test_environment_overrides_env_file(
+    monkeypatch,
+    tmp_path
+):
+    """Verify environment variable priority."""
+
+    env_file = tmp_path / ".env"
+
+    env_file.write_text(
+        "DB_HOST=file-database\n"
+        "DB_PASSWORD=TestPassword!\n",
+        encoding="utf-8"
+    )
+
+    monkeypatch.setenv("DB_HOST", "environment-database")
+
+    config = Settings(_env_file=env_file)
+
+    assert config.db_host == "environment-database"
+
+
+def test_constructor_overrides_environment(monkeypatch):
+    """Verify constructor argument priority."""
+
+    monkeypatch.setenv("DB_HOST", "environment-database")
+
+    config = Settings(
+        _env_file=None,
+        db_host="constructor-database",
+        db_password="TestPassword!"
+    )
+
+    assert config.db_host == "constructor-database"
+
+
+@pytest.mark.parametrize(
+    "port",
+    [0, -1, 65536, "invalid"]
+)
+def test_invalid_database_port(port):
+    """Verify invalid database ports are rejected."""
+
+    with pytest.raises(ValidationError) as exc:
+        Settings(
+            _env_file=None,
+            db_port=port,
+            db_password="TestPassword!"
+        )
+
+    assert exc.value.errors()[0]["loc"] == ("db_port",)
+
+
+@pytest.mark.parametrize("port", [1, 65535])
+def test_valid_database_port_boundaries(port):
+    """Verify valid database port boundaries."""
+
+    config = Settings(
+        _env_file=None,
+        db_port=port,
+        db_password="TestPassword!"
+    )
+
+    assert config.db_port == port
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["db_host", "db_name", "db_user"]
+)
+def test_empty_database_settings(field):
+    """Verify required database values are not empty."""
+
+    with pytest.raises(ValidationError) as exc:
+        Settings(
+            _env_file=None,
+            db_password="TestPassword!",
+            **{field: ""}
+        )
+
+    assert exc.value.errors()[0]["loc"] == (field,)
+
+
+def test_missing_database_password():
+    """Verify that a database password is required."""
+
+    with pytest.raises(ValidationError) as exc:
+        Settings(_env_file=None)
+
+    assert exc.value.errors()[0]["loc"] == ("db_password",)
+
+
+def test_empty_database_password():
+    """Verify that empty database passwords are rejected."""
+
+    with pytest.raises(ValidationError) as exc:
+        Settings(
+            _env_file=None,
+            db_password=""
+        )
+
+    assert exc.value.errors()[0]["loc"] == ("db_password",)
+
+
+@pytest.mark.parametrize(
+    "environment",
+    ["development", "testing", "production"]
+)
+def test_valid_application_environments(environment):
+    """Verify supported application environments."""
+
+    config = Settings(
+        _env_file=None,
+        app_env=environment,
+        db_password="TestPassword!"
+    )
+
+    assert config.app_env == environment
+
+
+def test_invalid_application_environment():
+    """Verify unsupported environments are rejected."""
+
+    with pytest.raises(ValidationError) as exc:
+        Settings(
+            _env_file=None,
+            app_env="invalid",
+            db_password="TestPassword!"
+        )
+
+    assert exc.value.errors()[0]["loc"] == ("app_env",)
+
+
+@pytest.mark.parametrize(
+    "level",
+    ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+)
+def test_valid_log_levels(level):
+    """Verify supported logging levels."""
+
+    config = Settings(
+        _env_file=None,
+        log_level=level,
+        db_password="TestPassword!"
+    )
+
+    assert config.log_level == level
+
+
+def test_invalid_log_level():
+    """Verify unsupported logging levels are rejected."""
+
+    with pytest.raises(ValidationError) as exc:
+        Settings(
+            _env_file=None,
+            log_level="INVALID",
+            db_password="TestPassword!"
+        )
+
+    assert exc.value.errors()[0]["loc"] == ("log_level",)
+
+
+def test_settings_caching(monkeypatch, tmp_path):
+    """Verify that settings instances are cached."""
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DB_PASSWORD", "TestPassword!")
+
+    first = get_settings()
+    second = get_settings()
+
+    assert first is second
+
+
+def test_settings_cache_clear(monkeypatch, tmp_path):
+    """Verify that clearing the cache reloads settings."""
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DB_PASSWORD", "TestPassword!")
+    monkeypatch.setenv("DB_HOST", "first-database")
+
+    first = get_settings()
+
+    monkeypatch.setenv("DB_HOST", "second-database")
+
+    get_settings.cache_clear()
+
+    second = get_settings()
+
+    assert first is not second
+    assert first.db_host == "first-database"
+    assert second.db_host == "second-database"
