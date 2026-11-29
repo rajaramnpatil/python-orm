@@ -55,3 +55,42 @@ class UserRead(BaseSchema):
     username: str
     email: EmailStr
     created_at: datetime
+
+class UserLogin(BaseSchema):
+    """Schema for user credential verification."""
+
+    username: str = Field(
+        min_length=3,
+        max_length=50
+    )
+
+    password: SecretStr = Field(
+        min_length=1
+    )
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def validate_username(cls, value):
+        """Remove leading and trailing whitespace."""
+
+        if isinstance(value, str):
+            return value.strip()
+
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(
+        cls,
+        value: SecretStr
+    ) -> SecretStr:
+        """Validate the bcrypt password byte limit."""
+
+        password = value.get_secret_value()
+
+        if len(password.encode("utf-8")) > 72:
+            raise ValueError(
+                "Password must not exceed 72 bytes"
+            )
+
+        return value    
