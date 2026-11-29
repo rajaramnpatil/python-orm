@@ -1,6 +1,21 @@
 """Tests for application and database configuration."""
 
 
+import logging
+
+from unittest.mock import MagicMock
+
+from sqlalchemy.exc import OperationalError
+from tenacity import wait_none
+
+from app.database_init import (
+    initialize_database,
+    wait_for_database,
+    MAX_RETRIES,
+    RETRY_WAIT_SECONDS
+)
+from app.models import User
+
 from unittest.mock import patch
 
 from sqlalchemy.engine import Engine
@@ -588,3 +603,316 @@ def test_database_engine_creation_parameters(
     finally:
         get_engine.cache_clear()
         get_settings.cache_clear()
+
+
+@pytest.fixture
+def mock_initialization_engine():
+    """Provide a mocked database engine and connection."""
+
+    with patch(
+        "app.database_init.get_engine"
+    ) as mock_get_engine:
+
+        engine = MagicMock(spec=Engine)
+        connection = MagicMock()
+
+        engine.connect.return_value.__enter__.return_value = (
+            connection
+        )
+
+        mock_get_engine.return_value = engine
+
+        yield engine, connection
+
+
+@pytest.fixture
+def database_connection_error():
+    """Provide a simulated database connection error."""
+
+    return OperationalError(
+        "SELECT 1",
+        {},
+        Exception("Database unavailable")
+    )
+
+
+@pytest.fixture
+def immediate_database_retry(monkeypatch):
+    """Disable retry waiting time during tests."""
+
+    monkeypatch.setattr(
+        wait_for_database.retry,
+        "wait",
+        wait_none()
+    )
+
+
+def test_database_retry_configuration():
+    """Verify database retry configuration."""
+
+    assert MAX_RETRIES == 5
+    assert RETRY_WAIT_SECONDS == 2
+
+
+def test_wait_for_database_success(
+    mock_initialization_engine
+):
+    """Verify successful database readiness check."""
+
+    engine, connection = mock_initialization_engine
+
+    wait_for_database()
+
+    engine.connect.assert_called_once()
+    connection.execute.assert_called_once()
+
+    query = connection.execute.call_args.args[0]
+
+    assert str(query) == "SELECT 1"
+
+
+def test_wait_for_database_connection_cleanup(
+    mock_initialization_engine
+):
+    """Verify database connection cleanup."""
+
+    engine, _ = mock_initialization_engine
+
+    wait_for_database()
+
+    engine.connect.return_value.__exit__.assert_called_once()
+
+
+def test_wait_for_database_success_logging(
+    mock_initialization_engine,
+    caplog
+):
+    """Verify successful database connection logging."""
+
+    with caplog.at_level(logging.INFO):
+        wait_for_database()
+
+    assert "Database connection successful" in caplog.text
+
+
+def test_wait_for_database_retry_success(
+    mock_initialization_engine,
+    database_connection_error,
+    immediate_database_retry
+):
+    """Verify retry succeeds after a temporary failure."""
+
+    engine, connection = mock_initialization_engine
+
+    connection_context = engine.connect.return_value
+
+    engine.connect.side_effect = [
+        database_connection_error,
+        connection_context
+    ]
+
+    wait_for_database()
+
+    assert engine.connect.call_count == 2
+    connection.execute.assert_called_once()
+
+
+def test_wait_for_database_multiple_retries(
+    mock_initialization_engine,
+    database_connection_error,
+    immediate_database_retry
+):
+    """Verify recovery after multiple connection failures."""
+
+    engine, connection = mock_initialization_engine
+
+    connection_context = engine.connect.return_value
+
+    engine.connect.side_effect = [
+        database_connection_error,
+        database_connection_error,
+        database_connection_error,
+        database_connection_error,
+        connection_context
+    ]
+
+    wait_for_database()
+
+    assert engine.connect.call_count == MAX_RETRIES
+    connection.execute.assert_called_once()
+
+
+def test_wait_for_database_retry_exhausted(
+    mock_initialization_engine,
+    database_connection_error,
+    immediate_database_retry
+):
+    """Verify failure after exhausting all retries."""
+
+    engine, _ = mock_initialization_engine
+
+    engine.connect.side_effect = database_connection_error
+
+    with pytest.raises(OperationalError):
+        wait_for_database()
+
+    assert engine.connect.call_count == MAX_RETRIES
+
+
+def test_wait_for_database_unexpected_error(
+    mock_initialization_engine
+):
+    """Verify unrelated exceptions are not retried."""
+
+    engine, _ = mock_initialization_engine
+
+    engine.connect.side_effect = RuntimeError(
+        "Unexpected error"
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Unexpected error"
+    ):
+        wait_for_database()
+
+    engine.connect.assert_called_once()
+
+
+def test_wait_for_database_retry_logging(
+    mock_initialization_engine,
+    database_connection_error,
+    immediate_database_retry,
+    caplog
+):
+    """Verify warning logging before retrying."""
+
+    engine, _ = mock_initialization_engine
+
+    connection_context = engine.connect.return_value
+
+    engine.connect.side_effect = [
+        database_connection_error,
+        connection_context
+    ]
+
+    with caplog.at_level(logging.WARNING):
+        wait_for_database()
+
+    assert any(
+        record.levelno == logging.WARNING
+        and "Retrying" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_initialize_database_success(
+    mock_initialization_engine
+):
+    """Verify successful database initialization."""
+
+    engine, _ = mock_initialization_engine
+
+    with patch(
+        "app.database_init.wait_for_database"
+    ) as mock_wait:
+
+        with patch.object(
+            User.metadata,
+            "create_all"
+        ) as mock_create_all:
+
+            initialize_database()
+
+            mock_wait.assert_called_once()
+
+            mock_create_all.assert_called_once_with(
+                bind=engine
+            )
+
+
+def test_initialize_database_registered_models():
+    """Verify the User model is registered in metadata."""
+
+    assert "users" in User.metadata.tables
+
+    assert User.metadata.tables["users"] is User.__table__
+
+
+def test_initialize_database_success_logging(
+    mock_initialization_engine,
+    caplog
+):
+    """Verify successful initialization logging."""
+
+    with patch(
+        "app.database_init.wait_for_database"
+    ):
+
+        with patch.object(
+            User.metadata,
+            "create_all"
+        ):
+
+            with caplog.at_level(logging.INFO):
+                initialize_database()
+
+    assert "Initializing database" in caplog.text
+
+    assert (
+        "Database initialized successfully"
+        in caplog.text
+    )
+
+
+def test_initialize_database_connection_failure(
+    database_connection_error,
+    caplog
+):
+    """Verify initialization fails if database is unavailable."""
+
+    with patch(
+        "app.database_init.wait_for_database"
+    ) as mock_wait:
+
+        mock_wait.side_effect = database_connection_error
+
+        with patch.object(
+            User.metadata,
+            "create_all"
+        ) as mock_create_all:
+
+            with pytest.raises(OperationalError):
+                initialize_database()
+
+            mock_create_all.assert_not_called()
+
+    assert "Database initialization failed" in caplog.text
+
+
+def test_initialize_database_table_creation_failure(
+    mock_initialization_engine,
+    caplog
+):
+    """Verify errors during table creation are propagated."""
+
+    with patch(
+        "app.database_init.wait_for_database"
+    ):
+
+        with patch.object(
+            User.metadata,
+            "create_all"
+        ) as mock_create_all:
+
+            mock_create_all.side_effect = RuntimeError(
+                "Table creation failed"
+            )
+
+            with pytest.raises(
+                RuntimeError,
+                match="Table creation failed"
+            ):
+                initialize_database()
+
+    assert "Database initialization failed" in caplog.text            
