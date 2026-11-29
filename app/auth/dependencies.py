@@ -1,5 +1,11 @@
 """Authentication and password security utilities."""
 
+from collections.abc import Generator
+
+from sqlalchemy.orm import Session
+
+from app.database import get_session_factory
+
 import bcrypt
 
 
@@ -56,3 +62,19 @@ def verify_password(
 
     except ValueError:
         return False
+
+
+def get_db() -> Generator[Session, None, None]:
+    """Provide a database session and ensure proper cleanup."""
+
+    session = get_session_factory()()
+
+    try:
+        yield session
+
+    except Exception:
+        session.rollback()
+        raise
+
+    finally:
+        session.close()

@@ -1,5 +1,17 @@
 """Tests for application and database configuration."""
 
+
+from unittest.mock import patch
+
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.database import (
+    Base,
+    get_engine,
+    get_session_factory
+)
+
 import pytest
 from pydantic import ValidationError
 from sqlalchemy.engine import URL
@@ -353,3 +365,226 @@ def test_settings_cache_clear(monkeypatch, tmp_path):
     assert first is not second
     assert first.db_host == "first-database"
     assert second.db_host == "second-database"
+
+
+@pytest.fixture
+def database_engine(monkeypatch, tmp_path):
+    """Provide an isolated SQLAlchemy engine for testing."""
+
+    monkeypatch.chdir(tmp_path)
+    
+    monkeypatch.setenv(
+        "DB_PASSWORD",
+        "TestPassword123!"
+    )
+
+    get_settings.cache_clear()
+    get_engine.cache_clear()
+    get_session_factory.cache_clear()
+
+    engine = get_engine()
+
+    yield engine
+
+    get_session_factory.cache_clear()
+    get_engine.cache_clear()
+    get_settings.cache_clear()
+
+    engine.dispose()
+
+
+def test_database_base_class():
+    """Verify the declarative base metadata."""
+
+    assert Base.metadata is not None
+
+
+def test_database_engine_creation(database_engine):
+    """Verify SQLAlchemy engine creation."""
+
+    assert isinstance(database_engine, Engine)
+
+
+def test_database_engine_driver(database_engine):
+    """Verify PostgreSQL driver configuration."""
+
+    assert (
+        database_engine.url.drivername
+        == "postgresql+psycopg2"
+    )
+
+
+def test_database_engine_caching(database_engine):
+    """Verify that the engine is reused."""
+
+    assert get_engine() is database_engine
+
+
+def test_database_engine_pool_size(database_engine):
+    """Verify the configured connection pool size."""
+
+    assert database_engine.pool.size() == 5
+
+
+def test_database_engine_default_echo(database_engine):
+    """Verify SQL logging is disabled by default."""
+
+    assert database_engine.echo is False
+
+
+def test_database_engine_debug_configuration(
+    monkeypatch,
+    tmp_path
+):
+    """Verify SQL logging can be enabled."""
+
+    monkeypatch.chdir(tmp_path)
+
+    monkeypatch.setenv(
+        "DB_PASSWORD",
+        "TestPassword123!"
+    )
+
+    monkeypatch.setenv("DEBUG", "true")
+
+    get_settings.cache_clear()
+    get_engine.cache_clear()
+
+    engine = get_engine()
+
+    try:
+        assert engine.echo is True
+
+    finally:
+        engine.dispose()
+        get_engine.cache_clear()
+        get_settings.cache_clear()
+
+
+def test_database_engine_configuration(
+    database_engine
+):
+    """Verify database connection configuration."""
+
+    assert database_engine.url.host == "localhost"
+    assert database_engine.url.port == 5432
+
+    assert (
+        database_engine.url.database
+        == "calculator_db"
+    )
+
+    assert database_engine.url.username == "postgres"
+
+
+def test_session_factory_creation(database_engine):
+    """Verify creation of the session factory."""
+
+    factory = get_session_factory()
+
+    assert isinstance(factory, sessionmaker)
+
+
+def test_session_factory_caching(database_engine):
+    """Verify the session factory is reused."""
+
+    first = get_session_factory()
+    second = get_session_factory()
+
+    assert first is second
+
+
+def test_session_factory_engine_binding(
+    database_engine
+):
+    """Verify sessions use the configured engine."""
+
+    factory = get_session_factory()
+
+    assert factory.kw["bind"] is database_engine
+
+
+def test_session_factory_configuration(
+    database_engine
+):
+    """Verify session configuration options."""
+
+    factory = get_session_factory()
+
+    assert factory.kw["autocommit"] is False
+    assert factory.kw["autoflush"] is False
+
+    assert (
+        factory.kw["expire_on_commit"] is False
+    )
+
+
+def test_database_session_creation(database_engine):
+    """Verify that a database session can be created."""
+
+    factory = get_session_factory()
+
+    with factory() as session:
+        assert isinstance(session, Session)
+        assert session.bind is database_engine
+
+
+def test_database_sessions_are_independent(
+    database_engine
+):
+    """Verify each request receives a separate session."""
+
+    factory = get_session_factory()
+
+    with factory() as first, factory() as second:
+        assert first is not second
+
+
+def test_database_engine_does_not_connect_immediately(
+    database_engine
+):
+    """Verify that connections are created only when needed."""
+
+    assert database_engine.pool.checkedout() == 0
+
+    factory = get_session_factory()
+
+    with factory():
+        assert database_engine.pool.checkedout() == 0
+
+
+def test_database_engine_creation_parameters(
+    monkeypatch,
+    tmp_path
+):
+    """Verify all parameters passed to create_engine."""
+
+    monkeypatch.chdir(tmp_path)
+
+    monkeypatch.setenv(
+        "DB_PASSWORD",
+        "TestPassword123!"
+    )
+
+    get_settings.cache_clear()
+    get_engine.cache_clear()
+
+    try:
+        with patch(
+            "app.database.create_engine"
+        ) as mock_create_engine:
+
+            get_engine()
+
+            mock_create_engine.assert_called_once_with(
+                get_settings().database_url,
+                pool_pre_ping=True,
+                pool_size=5,
+                max_overflow=10,
+                pool_recycle=1800,
+                echo=False
+            )
+
+    finally:
+        get_engine.cache_clear()
+        get_settings.cache_clear()
