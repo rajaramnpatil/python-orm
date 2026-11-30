@@ -85,7 +85,7 @@ def test_default_database_settings(settings):
 
     assert settings.db_host == "localhost"
     assert settings.db_port == 5432
-    assert settings.db_name == "calculator_db"
+    assert settings.db_name == "FastAPI_db"
     assert settings.db_user == "postgres"
 
 
@@ -110,7 +110,7 @@ def test_database_url(settings):
     assert url.password == "TestPassword123!"
     assert url.host == "localhost"
     assert url.port == 5432
-    assert url.database == "calculator_db"
+    assert url.database == "FastAPI_db"
 
 
 def test_database_url_masks_password(settings):
@@ -486,7 +486,7 @@ def test_database_engine_configuration(
 
     assert (
         database_engine.url.database
-        == "calculator_db"
+        == "FastAPI_db"
     )
 
     assert database_engine.url.username == "postgres"
@@ -597,7 +597,8 @@ def test_database_engine_creation_parameters(
                 pool_size=5,
                 max_overflow=10,
                 pool_recycle=1800,
-                echo=False
+                echo=False,
+                hide_parameters=True
             )
 
     finally:
@@ -915,4 +916,10 @@ def test_initialize_database_table_creation_failure(
             ):
                 initialize_database()
 
-    assert "Database initialization failed" in caplog.text            
+    assert "Database initialization failed" in caplog.text
+
+
+def test_database_engine_hides_parameters(database_engine):
+    """Verify sensitive SQL parameters are hidden."""
+
+    assert database_engine.hide_parameters is True                
