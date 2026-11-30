@@ -20,3 +20,6 @@ coverage.xml
 
 # macOS generated files
 .DS_Store
+
+# Generated test results
+test-results/
