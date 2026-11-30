@@ -26,6 +26,9 @@ from app.auth.dependencies import (
 
 from main import app
 
+# Mark all tests in this module as PostgreSQL integration tests.
+pytestmark = pytest.mark.postgres
+
 
 def test_postgres_connection(postgres_session):
     """Verify actual PostgreSQL connectivity."""
@@ -503,5 +506,4 @@ def test_postgres_api_readiness(postgres_api_client):
     assert response.status_code == 200
     assert response.json() == {"status": "ready"}
 
-                                    
                                     
