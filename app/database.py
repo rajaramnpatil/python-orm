@@ -25,7 +25,8 @@ def get_engine() -> Engine:
         pool_size=5,
         max_overflow=10,
         pool_recycle=1800,
-        echo=settings.debug
+        echo=settings.debug,
+        hide_parameters=True
     )
 
 

@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     )
 
     db_name: str = Field(
-        default="calculator_db",
+        default="FastAPI_db",
         min_length=1
     )
 
