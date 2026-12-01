@@ -1,5 +1,10 @@
 FROM python:3.14-slim-bookworm
 
+# Apply operating system security updates
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
+
 # Configure Python runtime behavior
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -13,7 +18,8 @@ COPY requirements.txt .
 
 RUN python -m pip install --upgrade pip setuptools wheel \
     && python -m pip install -r requirements.txt \
-    && python -m pip check
+    && python -m pip check \
+    && python -m pip uninstall -y pip
 
 # Create a non-root application user
 RUN groupadd --system appuser \
